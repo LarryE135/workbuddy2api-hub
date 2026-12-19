@@ -212,12 +212,12 @@ def strip_data_prefix(line):
     return line
 
 
-def clean_chunk(raw):
-    """Drop the empty noise fields the WorkBuddy gateway pads deltas with."""
-    try:
-        obj = json.loads(raw)
-    except Exception:
-        return raw
+def _clean_chunk_obj(obj):
+    """In-place cleanup of empty noise fields on a parsed chunk dict.
+
+    Returns (changed, drop): drop=True means the chunk became an empty delta
+    shell with no finish_reason and should be suppressed.
+    """
     changed = False
     if isinstance(obj.get("usage"), dict):
         before = dict(obj["usage"])
@@ -252,7 +252,31 @@ def clean_chunk(raw):
                 delta.pop(key)
                 changed = True
         if not delta and not choice.get("finish_reason"):
-            return ""
+            return changed, True
+    return changed, False
+
+
+def clean_chunk_dict(obj):
+    """Clean a parsed chunk dict directly without a redundant JSON round-trip."""
+    if not isinstance(obj, dict):
+        return ""
+    _changed, drop = _clean_chunk_obj(obj)
+    if drop:
+        return ""
+    return json.dumps(obj, ensure_ascii=False)
+
+
+def clean_chunk(raw):
+    """Drop the empty noise fields the WorkBuddy gateway pads deltas with."""
+    try:
+        obj = json.loads(raw)
+    except Exception:
+        return raw
+    if not isinstance(obj, dict):
+        return raw
+    changed, drop = _clean_chunk_obj(obj)
+    if drop:
+        return ""
     return json.dumps(obj, ensure_ascii=False) if changed else raw
 
 
@@ -284,6 +308,9 @@ def clean_responses_frame(frame):
     event: 行原样保留。解析失败原样返回（不破坏未知格式）。
     """
     if not frame:
+        return frame
+    # Fast path: skip decode + JSON parse when neither target key appears.
+    if b"function_call" not in frame and b"tool_calls" not in frame:
         return frame
     try:
         text = frame.decode("utf-8")
